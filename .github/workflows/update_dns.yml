@@ -125,6 +125,101 @@ jobs:
           print("同源追踪报告的 WARP 状态：" + (warp if warp in {"on", "off", "plus"} else "未知"))
           PY
 
+      - name: 单次验证已知可用的目标
+        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'diagnose' }}
+        env:
+          PPIP_TEST_TARGET: ${{ secrets.PPIP_TEST_TARGET }}
+        run: |
+          python - <<'PY'
+          import ipaddress
+          import os
+          import re
+
+          import requests
+
+          target = os.environ.get("PPIP_TEST_TARGET", "").strip()
+          if not target:
+              print("未配置 PPIP_TEST_TARGET，已跳过单目标验证。")
+              raise SystemExit(0)
+
+          match = re.fullmatch(r"([0-9.]+):([0-9]{1,5})", target)
+          if not match or not 1 <= int(match[2]) <= 65535:
+              raise SystemExit("PPIP_TEST_TARGET 必须是公网 IPv4:端口。")
+          try:
+              address = ipaddress.IPv4Address(match[1])
+          except ValueError:
+              raise SystemExit("PPIP_TEST_TARGET 的 IPv4 地址无效。") from None
+          if not address.is_global or address.is_multicast or address.is_reserved:
+              raise SystemExit("PPIP_TEST_TARGET 必须是公网单播 IPv4 地址。")
+
+          # 只检查明确配置的自有或获准目标一次，不从公开候选列表取地址。
+          try:
+              response = requests.get(
+                  "https://api.090227.xyz/check",
+                  params={"proxyip": target}, timeout=15, allow_redirects=False,
+              )
+          except requests.exceptions.RequestException as error:
+              raise SystemExit(f"检测接口请求失败：{type(error).__name__}") from None
+
+          print(f"/check 外层 HTTP：{response.status_code}")
+          if response.status_code != 200:
+              raise SystemExit("检测接口未返回 HTTP 200，未跟随重定向。")
+          try:
+              data = response.json()
+          except ValueError:
+              raise SystemExit("检测接口未返回有效 JSON。") from None
+          if not isinstance(data, dict) or type(data.get("success")) is not bool:
+              raise SystemExit("检测接口未返回有效的单目标结果。")
+          if "candidate" in data and data["candidate"] != target:
+              raise SystemExit("检测接口返回的目标不匹配。")
+
+          def flag(value):
+              return "是" if value is True else "否" if value is False else "未返回或格式异常"
+
+          print(f"success：{flag(data['success'])}")
+          print(f"supports_ipv4：{flag(data.get('supports_ipv4'))}")
+          print(f"supports_ipv6：{flag(data.get('supports_ipv6'))}")
+          probes = data.get("probe_results")
+          ipv4 = probes.get("ipv4") if isinstance(probes, dict) else None
+          if not isinstance(ipv4, dict):
+              print("服务端未返回 IPv4 探针详情。")
+              raise SystemExit(0)
+          print(f"IPv4 探针通过：{flag(ipv4.get('ok'))}")
+          status = ipv4.get("status_code")
+          has_status = type(status) is int and 100 <= status <= 599
+          print(f"IPv4 探针 HTTP：{status if has_status else '未返回'}")
+
+          stages = (("http_ms", "HTTP 请求与读取"), ("tls_ms", "TLS 握手"), ("connect_ms", "TCP 连接"))
+          completed = "未能从响应确认"
+          if has_status:
+              completed = "收到 HTTP 响应"
+          else:
+              for key, label in stages:
+                  duration = ipv4.get(key)
+                  if type(duration) in (int, float) and 0 <= duration < float("inf"):
+                      completed = label
+                      break
+          print(f"IPv4 最近可确认的阶段：{completed}")
+
+          error = ipv4.get("error")
+          if ipv4.get("ok") is False and isinstance(error, str) and error:
+              message = error.lower().partition(" body:")[0]
+              for markers, category in (
+                  (("prohibited address", "tcp loop detected"), "服务端报告连接受限"),
+                  (("connection refused", "econnrefused"), "TCP 连接被拒绝"),
+                  (("tcp connect",), "TCP 连接失败"),
+                  (("证书", "certificate", "tls"), "TLS 或证书错误"),
+                  (("http read", "http write"), "HTTP 读写错误"),
+                  (("invalid json response", "missing exit ip"), "探针响应格式异常"),
+                  (("timeout", "timed out"), "超时"),
+              ):
+                  if any(marker in message for marker in markers):
+                      print(f"IPv4 错误类别：{category}")
+                      break
+              else:
+                  print("IPv4 错误类别：服务端返回未识别错误（原文不输出）")
+          PY
+
       - name: Run update_dns.py
         if: ${{ github.event.inputs.mode != 'diagnose' }}
         env:
