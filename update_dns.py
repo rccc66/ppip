@@ -3,6 +3,8 @@ os.environ["ORT_LOG_LEVEL"] = "ERROR"
 
 import re, time, json, logging, subprocess, requests, urllib3
 import concurrent.futures
+from collections import Counter
+from ipaddress import IPv4Address
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
@@ -35,6 +37,8 @@ CFST_BINARY = os.getenv("CFST_BINARY", "./cfst")
 
 ABUSE_CHECK_URL = "https://api.abuseipdb.com/api/v2/check"
 CF_DNS_RECORDS_URL = f"https://api.cloudflare.com/client/v4/zones/{CF_ZONE_ID}/dns_records"
+# 与工作流约定：只有 DNS 写入前的暂时性问题才请求整轮重试。
+RETRY_EXIT_CODE = 75
 
 
 # ---------- Cloudflare 配置校验 ----------
@@ -103,62 +107,153 @@ def fetch_ips_from_ppip():
 
 
 # ---------- 第二步：批量验证 IP ----------
+def _is_ipv4(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        IPv4Address(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _probe_error_summary(probe):
+    code = probe.get("status_code")
+    if type(code) is int and 100 <= code <= 599:
+        if code == 200:
+            return "IPv4 探针 HTTP 200 但未返回有效结果"
+        return f"IPv4 探针 HTTP {code}"
+    # 只展示类别，不输出远端响应正文、证书名或原始错误文本。
+    error = probe.get("error")
+    if isinstance(error, str):
+        message = error.lower()
+        for marker, summary in (
+            ("tcp connect", "IPv4 探针 TCP 连接失败"),
+            ("tls", "IPv4 探针 TLS 失败"),
+            ("证书", "IPv4 探针证书校验失败"),
+            ("timeout", "IPv4 探针超时"),
+        ):
+            if marker in message:
+                return summary
+    return "IPv4 探针未通过"
+
+
+def _parse_ppip_result(target, ip, data):
+    if not isinstance(data, dict) or type(data.get("success")) is not bool:
+        return "unknown", "接口结果缺少 success", None
+    if "candidate" in data and data["candidate"] != target:
+        return "unknown", "接口返回的目标不一致", None
+
+    supports_ipv4 = data.get("supports_ipv4")
+    if "supports_ipv4" in data and type(supports_ipv4) is not bool:
+        return "unknown", "接口的 supports_ipv4 格式异常", None
+
+    probes = data.get("probe_results")
+    if not isinstance(probes, dict):
+        return "unknown", "接口结果缺少探针信息", None
+    ipv4 = probes.get("ipv4")
+    if ipv4 is None and data["success"] and supports_ipv4 is False:
+        ipv6 = probes.get("ipv6")
+        if isinstance(ipv6, dict) and ipv6.get("ok") is True:
+            return "invalid", "仅 IPv6 通过", None
+    if not isinstance(ipv4, dict) or type(ipv4.get("ok")) is not bool:
+        return "unknown", "IPv4 探针结果缺失或格式异常", None
+    if not ipv4["ok"]:
+        if supports_ipv4 is True:
+            return "unknown", "接口的 IPv4 判定不一致", None
+        return "invalid", _probe_error_summary(ipv4), None
+    if not data["success"] or supports_ipv4 is False:
+        return "unknown", "接口的 IPv4 判定不一致", None
+
+    exit_info = ipv4.get("exit")
+    exit_ip = (exit_info.get("ip") or exit_info.get("ipAddress")) if isinstance(exit_info, dict) else None
+    if not _is_ipv4(exit_ip):
+        return "unknown", "接口未返回有效的 IPv4 出口", None
+    latency = data.get("responseTime")
+    if type(latency) not in (int, float) or not 0 <= latency < float("inf"):
+        latency = None
+    return "valid", None, {
+        "target": target,
+        "ip": ip,
+        "exit_ip": exit_ip,
+        "country": exit_info.get("country"),
+        "asOrganization": exit_info.get("asOrganization"),
+        "latency": latency,
+        "colo": data.get("colo"),
+    }
+
+
 def _check_one_ip(target):
-    """调用 PPIP /check 验证单个 IP，返回详情 dict 或 None。失败重试 PPIP_CHECK_RETRIES 次。"""
-    last_err = None
-    for attempt in range(PPIP_CHECK_RETRIES + 1):
+    """返回状态、日志摘要和通过详情；只重试暂时性的接口错误。"""
+    if not isinstance(target, str):
+        return "unknown", "候选格式异常", None
+    ip, sep, port = target.partition(":")
+    if not _is_ipv4(ip):
+        return "unknown", "候选不是 IPv4 地址，未检测", None
+    if sep and (not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535):
+        return "unknown", "候选端口格式异常", None
+
+    retries = max(0, PPIP_CHECK_RETRIES)
+    for attempt in range(retries + 1):
+        retryable = False
         try:
-            r = requests.get(PPIP_CHECK_URL,
-                             params={"proxyip": target}, timeout=PPIP_CHECK_TIMEOUT)
-            r.raise_for_status()
-            data = r.json()
-            if not data.get("success"):
-                return None  # 明确失败，不重试
-            ipv4 = data.get("probe_results", {}).get("ipv4", {})
-            if not ipv4.get("ok"):
-                return None  # 明确失败，不重试
-            exit_info = ipv4.get("exit") or {}
-            return {
-                "target": target,
-                "ip": target.split(":")[0],
-                "exit_ip": exit_info.get("ip"),
-                "country": exit_info.get("country"),
-                "asOrganization": exit_info.get("asOrganization"),
-                "latency": data.get("responseTime"),
-                "colo": data.get("colo"),
-            }
-        except Exception as e:
-            last_err = e
-            # 网络异常/超时/429 等才重试；其它直接放弃
-            if attempt < PPIP_CHECK_RETRIES:
-                time.sleep(1)
-                continue
-    # 所有重试都失败
-    return None
+            r = requests.get(PPIP_CHECK_URL, params={"proxyip": target},
+                             timeout=PPIP_CHECK_TIMEOUT, allow_redirects=False)
+        except requests.exceptions.Timeout:
+            reason = "接口请求超时"
+            retryable = True
+        except requests.exceptions.SSLError:
+            reason = "接口 TLS 校验失败"
+        except requests.exceptions.ProxyError:
+            reason = "接口代理连接失败"
+        except requests.exceptions.ConnectionError:
+            reason = "接口连接失败"
+            retryable = True
+        except requests.exceptions.RequestException:
+            reason = "接口请求异常"
+        else:
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                except ValueError:
+                    return "unknown", "接口 HTTP 200 但响应不是有效 JSON", None
+                return _parse_ppip_result(target, ip, data)
+            reason = f"接口 HTTP {r.status_code}"
+            retryable = r.status_code in (408, 429) or 500 <= r.status_code <= 599
+
+        if not retryable or attempt == retries:
+            return ("temporary" if retryable else "unknown"), reason, None
+        time.sleep(1)
 
 
 def check_ips_via_ppip(targets, label="第二步"):
-    """并发验证 IP，返回有效 IP 详情列表"""
+    """并发验证 IP，返回通过详情及每个目标的状态。"""
     log.info(f"===== {label}：批量验证 IP（并发 {PPIP_CONCURRENCY}） =====")
     valid_ips = []
-    failed_count = 0
+    statuses = {}
+    reasons = Counter()
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=PPIP_CONCURRENCY) as ex:
         futures = {ex.submit(_check_one_ip, t): t for t in targets}
         for i, fut in enumerate(concurrent.futures.as_completed(futures), 1):
-            result = fut.result()
-            if result:
+            status, reason, result = fut.result()
+            target = futures[fut]
+            if isinstance(target, str):
+                statuses[target] = status
+            if status == "valid":
                 valid_ips.append(result)
                 log.info(f"  [{i}/{len(targets)}] ✅ {result['ip']} "
                          f"({result['country']}, {result['asOrganization']}, "
                          f"{result['latency']}ms)")
             else:
-                failed_count += 1
-                if i % 10 == 0:
-                    log.info(f"  [{i}/{len(targets)}] 进度...")
+                reasons[status, reason] += 1
 
-    log.info(f"✅ 有效 IP: {len(valid_ips)}, 失败: {failed_count}")
-    return valid_ips
+    unverified = sum(count for (status, _), count in reasons.items() if status in {"unknown", "temporary"})
+    invalid = sum(count for (status, _), count in reasons.items() if status == "invalid")
+    log.info(f"有效 IP: {len(valid_ips)}，探针未通过: {invalid}，未能判定: {unverified}")
+    for (_, reason), count in reasons.most_common(6):
+        log.info(f"  {reason}：{count} 个")
+    return valid_ips, statuses
 
 
 # ---------- 第三步：AbuseIPDB 纯净度检测 ----------
@@ -198,13 +293,15 @@ _DNS_CACHE_TTL = 60  # 缓存 60 秒
 
 
 def get_dns_records():
-    """获取所有 DNS A 记录（自动翻页，避免 >100 条被漏掉）"""
+    """读取指定名称的全部 A 记录；分页或记录异常时不使用不完整结果。"""
     fqdn = f"{CF_DNS_NAME}.{CF_DOMAIN}"
     headers = {"Authorization": f"Bearer {CF_API_TOKEN}",
                "Content-Type": "application/json"}
     all_records = []
+    record_ids = set()
     page = 1
-    per_page = 200  # Cloudflare API 最大允许 1000，用 200 安全
+    per_page = 200
+    expected_pages = None
     while True:
         r = requests.get(CF_DNS_RECORDS_URL, headers=headers,
                          params={"type": "A", "name": fqdn,
@@ -212,15 +309,32 @@ def get_dns_records():
                          timeout=15)
         r.raise_for_status()
         data = r.json()
-        records = data.get("result", [])
+        if not isinstance(data, dict) or data.get("success") is not True:
+            raise ValueError("Cloudflare 未确认 DNS 查询成功")
+        records = data.get("result")
+        info = data.get("result_info")
+        if not isinstance(records, list) or not isinstance(info, dict):
+            raise ValueError("Cloudflare DNS 分页数据异常")
+        total_pages = info.get("total_pages")
+        if (type(total_pages) is not int or total_pages < 0
+                or info.get("page", page) != page
+                or (expected_pages is not None and total_pages != expected_pages)
+                or (not records and (page > 1 or total_pages > 1))
+                or (records and page > total_pages)):
+            raise ValueError("Cloudflare DNS 分页不完整或列表已变化")
+        expected_pages = total_pages
+        for record in records:
+            if (not isinstance(record, dict) or record.get("type") != "A"
+                    or not isinstance(record.get("name"), str)
+                    or record["name"].rstrip(".").lower() != fqdn.rstrip(".").lower()
+                    or not isinstance(record.get("id"), str) or not record["id"]
+                    or record["id"] in record_ids or not _is_ipv4(record.get("content"))):
+                raise ValueError("Cloudflare 返回不匹配或重复的 DNS 记录")
+            record_ids.add(record["id"])
         all_records.extend(records)
-        # 检查是否还有下一页
-        result_info = data.get("result_info", {})
-        total_pages = result_info.get("total_pages", 1)
-        if page >= total_pages or not records:
-            break
+        if page >= total_pages:
+            return all_records
         page += 1
-    return all_records
 
 
 def _get_existing_dns_ips():
@@ -253,17 +367,15 @@ def create_dns_record(ip):
                       headers={"Authorization": f"Bearer {CF_API_TOKEN}",
                                "Content-Type": "application/json"},
                       json=payload, timeout=15)
-    if r.status_code != 200:
-        try:
-            err = r.json()
-            log.error(f"❌ 添加 {ip} 失败 HTTP {r.status_code}: {err}")
-        except Exception:
-            log.error(f"❌ 添加 {ip} 失败 HTTP {r.status_code}: {r.text[:300]}")
-        r.raise_for_status()
+    r.raise_for_status()
+    data = r.json()
+    record = data.get("result") if isinstance(data, dict) else None
+    if (not isinstance(data, dict) or data.get("success") is not True
+            or not isinstance(record, dict) or record.get("content") != ip):
+        raise ValueError("Cloudflare 未确认添加该记录")
     log.info(f"已添加 DNS: {fqdn} -> {ip}")
     # 更新缓存
     existing.add(ip)
-    _DNS_IP_CACHE = existing
 
 
 def delete_dns_record(rid, ip):
@@ -272,6 +384,11 @@ def delete_dns_record(rid, ip):
                                  "Content-Type": "application/json"},
                         timeout=15)
     r.raise_for_status()
+    data = r.json()
+    if (not isinstance(data, dict) or data.get("success") is not True
+            or not isinstance(data.get("result"), dict) or data["result"].get("id") != rid):
+        raise ValueError("Cloudflare 未确认删除该记录")
+    _invalidate_dns_cache()
     log.info(f"已删除: {ip}")
 
 
@@ -282,40 +399,32 @@ def add_ips_to_dns(clean_ips):
         try:
             create_dns_record(item["ip"])
             added.append(item["ip"])
-        except Exception:
-            pass
+        except (requests.exceptions.RequestException, ValueError) as e:
+            log.warning(f"DNS 添加未能确认：{type(e).__name__}")
         time.sleep(0.3)
-    log.info(f"添加成功 {len(added)}/{len(clean_ips)} 个 IP")
+    log.info(f"确认已存在或已添加 {len(added)}/{len(clean_ips)} 个 IP")
     return added
 
 
 # ---------- 第五步：用 PPIP API 复检 IP ----------
 def verify_proxyips_via_api():
-    """调用 PPIP /check 复检所有 DNS 记录里的 IP。
-    返回 (ip_status, latency_map):
-      ip_status: {ip: 'valid'/'invalid'}
-      latency_map: {ip: latency_ms}
-    """
-    log.info(f"===== 第五步：用 PPIP API 复检 IP =====")
-
+    """返回复检时的记录、每个 IP 的状态和有效延迟。"""
+    log.info("===== 第五步：用 PPIP API 复检 IP =====")
     records = get_dns_records()
     if not records:
         log.info("无 DNS 记录")
-        return {}, {}
+        return [], {}, {}
 
-    all_ips = [r["content"] for r in records]
+    all_ips = list(dict.fromkeys(r["content"] for r in records))
     log.info(f"复检 {len(all_ips)} 个 IP")
-
     targets = [f"{ip}:443" for ip in all_ips]
-    valid_results = check_ips_via_ppip(targets, label="复检")
+    valid_results, statuses = check_ips_via_ppip(targets, label="复检")
+    ip_status = {ip: statuses.get(f"{ip}:443", "unknown") for ip in all_ips}
+    latency_map = {r["ip"]: r["latency"] for r in valid_results if r["latency"] is not None}
 
-    valid_ips = {r["ip"] for r in valid_results}
-    latency_map = {r["ip"]: r.get("latency") for r in valid_results if r.get("latency") is not None}
-
-    log.info(f"复检通过: {len(valid_ips)}/{len(all_ips)}")
-
-    ip_status = {ip: ("valid" if ip in valid_ips else "invalid") for ip in all_ips}
-    return ip_status, latency_map
+    passed = sum(status == "valid" for status in ip_status.values())
+    log.info(f"复检通过: {passed}/{len(all_ips)}")
+    return records, ip_status, latency_map
 
 
 # ---------- 第七步：CloudflareST 测速 ----------
@@ -371,50 +480,56 @@ def run_cloudflare_speedtest(valid_ips):
     return results
 
 
-# ---------- 第六步：清理失败 + 高延迟 IP ----------
-def cleanup_failed_ips(ip_status, latency_map=None):
-    """清理失败 IP + 延迟超过 PPIP_MAX_LATENCY_MS 的 IP"""
-    latency_map = latency_map or {}
+# ---------- 第六步：有保护的 DNS 清理 ----------
+def _record_snapshot(records):
+    return {(r["id"], r["name"], r["type"], r["content"]) for r in records}
 
-    # 1) 收集失败 IP
-    failed = [ip for ip, s in ip_status.items() if s == "invalid"]
 
-    # 2) 收集高延迟 IP
-    high_latency = []
-    if PPIP_MAX_LATENCY_MS > 0:
-        for ip, lat in latency_map.items():
-            if lat is not None and lat > PPIP_MAX_LATENCY_MS:
-                # 仅当 check 通过但延迟高时，加入清理列表
-                if ip_status.get(ip) == "valid":
-                    high_latency.append((ip, lat))
+def cleanup_failed_ips(records, ip_status, latency_map):
+    """复检可信且有可保留的记录才清理；返回本轮状态。"""
+    if not records:
+        return "empty"
+    passed = {ip for ip, status in ip_status.items() if status == "valid"}
+    if not passed:
+        log.warning("复检没有 IPv4 通过，已跳过清理，保留现有 DNS")
+        return "skipped"
+    if any(ip_status.get(r["content"]) not in {"valid", "invalid"} for r in records):
+        log.warning("复检有无法判定的结果，已跳过清理，保留现有 DNS")
+        return "skipped"
 
-    # 3) 合并去重
-    to_delete = set(failed) | {ip for ip, _ in high_latency}
+    # 探针失败只报告，不据此自动删除；上游探针失败不等于记录失效。
+    failed_count = sum(status == "invalid" for status in ip_status.values())
+    if failed_count:
+        log.warning(f"{failed_count} 个 IP 探针未通过，只报告，不删除")
 
-    if not to_delete:
+    high_latency = {ip for ip in passed if PPIP_MAX_LATENCY_MS > 0
+                    and ip in latency_map and latency_map[ip] > PPIP_MAX_LATENCY_MS}
+    if not high_latency:
         log.info("===== 无需清理 =====")
-        return
+        return "done"
 
-    log.info(f"===== 清理 {len(to_delete)} 个 IP =====")
-    log.info(f"  失败: {len(failed)} 个")
-    log.info(f"  高延迟(>{PPIP_MAX_LATENCY_MS}ms): {len(high_latency)} 个")
+    # 必须留下至少一条本轮通过且不在删除名单里的同名 A 记录。
+    if not any(r["content"] in passed - high_latency for r in records):
+        log.warning("清理后将无本轮通过的 A 记录可保留，已跳过清理")
+        return "skipped"
+    if _record_snapshot(get_dns_records()) != _record_snapshot(records):
+        log.warning("DNS 记录在复检期间发生变化，已跳过清理")
+        return "skipped"
 
-    if high_latency:
-        for ip, lat in high_latency[:10]:  # 只打印前 10 个避免刷屏
-            log.info(f"  高延迟示例: {ip} ({lat}ms)")
-        if len(high_latency) > 10:
-            log.info(f"  ... 还有 {len(high_latency)-10} 个高延迟 IP")
-
-    records = get_dns_records()
+    log.info(f"===== 清理 {len(high_latency)} 个已通过但高延迟的 IP =====")
     deleted_count = 0
     for r in records:
-        if r["content"] in to_delete:
-            try:
-                delete_dns_record(r["id"], r["content"])
-                deleted_count += 1
-            except Exception as e:
-                log.info(f"删除失败 {r['content']}: {e}")
+        if r["content"] not in high_latency:
+            continue
+        try:
+            delete_dns_record(r["id"], r["content"])
+            deleted_count += 1
+        except (requests.exceptions.RequestException, ValueError) as e:
+            log.error(f"删除未能确认，已停止后续删除：{type(e).__name__}")
+            log.info(f"本轮已确认删除 {deleted_count} 个 DNS 记录")
+            return "skipped"
     log.info(f"已删除 {deleted_count} 个 DNS 记录")
+    return "done"
 
 
 # ---------- 主流程 ----------
@@ -428,15 +543,15 @@ def run_cleanup_only():
         log.error("❌ Cloudflare 配置校验失败")
         sys.exit(1)
 
-    records = get_dns_records()
-    if not records:
-        log.info("无 DNS 记录可清理")
-        return
-
-    log.info(f"===== 独立清理模式：复检 {len(records)} 个 DNS 记录 =====")
-    ip_status, latency_map = verify_proxyips_via_api()
-    if ip_status:
-        cleanup_failed_ips(ip_status, latency_map)
+    log.info("===== 独立清理模式 =====")
+    try:
+        records, ip_status, latency_map = verify_proxyips_via_api()
+        outcome = cleanup_failed_ips(records, ip_status, latency_map)
+    except (requests.exceptions.RequestException, ValueError) as e:
+        log.error(f"独立清理未完成：{type(e).__name__}")
+        sys.exit(2)
+    if outcome == "skipped":
+        sys.exit(2)
     log.info("===== 清理完毕 =====")
 
 
@@ -455,9 +570,11 @@ def main():
         log.error("❌ 未获取到候选 IP")
         sys.exit(1)
 
-    valid_ips = check_ips_via_ppip(targets, label="第二步")
+    valid_ips, statuses = check_ips_via_ppip(targets, label="第二步")
     if not valid_ips:
-        log.error("❌ 无有效 IP")
+        log.error("❌ 无候选 IP 通过 IPv4 验证，未修改 DNS；原因见上方汇总")
+        if statuses and all(status == "temporary" for status in statuses.values()):
+            sys.exit(RETRY_EXIT_CODE)
         sys.exit(1)
 
     clean_ips = filter_clean_ips(valid_ips)
@@ -467,28 +584,24 @@ def main():
 
     added_ips = add_ips_to_dns(clean_ips)
     if not added_ips:
-        log.error("❌ DNS 添加全部失败")
-        sys.exit(1)
-    log.info(f"成功添加 {len(added_ips)} 个 DNS 记录")
+        log.error("❌ 未能确认任何 DNS 添加结果，不自动重试写入")
+        sys.exit(2)
+    log.info(f"确认有 {len(added_ips)} 个目标已存在或已添加到 DNS")
 
-    # 关键：用 try/finally 保证即使复检异常，cleanup 也会执行
-    ip_status = {}
-    latency_map = {}
+    # DNS 已有可能发生变更；复检异常时不再补跑整批或自动重试写入。
     try:
-        ip_status, latency_map = verify_proxyips_via_api()
-    except Exception as e:
-        log.error(f"❌ 复检异常: {e}")
-        log.info("尝试独立清理流程...")
-        try:
-            ip_status, latency_map = verify_proxyips_via_api()
-        except Exception as e2:
-            log.error(f"❌ 独立清理也失败: {e2}")
+        records, ip_status, latency_map = verify_proxyips_via_api()
+        outcome = cleanup_failed_ips(records, ip_status, latency_map)
+    except (requests.exceptions.RequestException, ValueError) as e:
+        log.error(f"复检或清理未完成：{type(e).__name__}")
+        sys.exit(2)
 
+    if outcome == "skipped":
+        sys.exit(2)
     if ip_status:
-        cleanup_failed_ips(ip_status, latency_map)
-        # 测速只用通过 + 低延迟的 IP
+        # 只用本轮明确通过且符合延迟条件的 IP 测速。
         valid_after_check = [ip for ip, s in ip_status.items() if s == "valid"
-                            and (not latency_map or latency_map.get(ip, 0) <= PPIP_MAX_LATENCY_MS)]
+                            and ip in latency_map and latency_map[ip] <= PPIP_MAX_LATENCY_MS]
         run_cloudflare_speedtest(valid_after_check)
 
     log.info("===== 全部完毕 =====")
