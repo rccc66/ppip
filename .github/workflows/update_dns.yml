@@ -19,6 +19,10 @@ jobs:
   update_dns:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # 避免定时更新和手动清理同时操作同一组记录。
+    concurrency:
+      group: ppip-dns-update
+      cancel-in-progress: false
 
     steps:
       - name: Checkout
@@ -138,12 +142,12 @@ jobs:
           # 读取模式输入
           RUN_MODE: ${{ github.event.inputs.mode || 'full' }}
         run: |
-          # 决定子命令
+          # 决定子命令；清理模式不自动重跑。
+          CMD=(python update_dns.py)
           if [ "$RUN_MODE" = "cleanup" ]; then
-            CMD="python update_dns.py cleanup"
+            CMD+=(cleanup)
             echo "🧹 运行清理模式"
           else
-            CMD="python update_dns.py"
             echo "🚀 运行完整流程"
           fi
 
@@ -153,13 +157,22 @@ jobs:
             echo "开始执行任务，第 $((n+1)) 次"
             echo "=============================="
 
-            $CMD
-            code=$?
+            # 在条件里执行，避免 Bash 在记录失败码前结束步骤。
+            if "${CMD[@]}"; then
+              code=0
+            else
+              code=$?
+            fi
 
             echo "脚本退出码: $code"
             if [ "$code" -eq 0 ]; then
               echo "任务成功"
               break
+            fi
+            # Python 仅在进入 DNS 写入前用 75 请求整轮重试。
+            if [ "$RUN_MODE" = "cleanup" ] || [ "$code" -ne 75 ]; then
+              echo "本轮不自动重试"
+              exit "$code"
             fi
 
             n=$((n+1))
@@ -175,7 +188,7 @@ jobs:
 
           if [ "$n" -ge 3 ]; then
             echo "最终失败"
-            exit 1
+            exit "$code"
           fi
 
       - name: Upload Debug Artifacts
@@ -184,8 +197,7 @@ jobs:
         with:
           name: debug-${{ github.run_id }}
           path: |
-            *.txt
-            *.log
-            *.csv
+            cf_ips.txt
+            cf_speedtest.csv
           if-no-files-found: ignore
           retention-days: 7
