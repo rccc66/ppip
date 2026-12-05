@@ -6,13 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: '运行模式：full=完整流程 / cleanup=只清理旧失败记录'
+        description: '运行模式：full=完整流程 / cleanup=只清理旧失败记录 / diagnose=只查访问出口'
         required: false
         default: 'full'
         type: choice
         options:
           - full
           - cleanup
+          - diagnose
 
 jobs:
   update_dns:
@@ -41,7 +42,87 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: 诊断检测接口的访问出口
+        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'diagnose' }}
+        run: |
+          python - <<'PY'
+          import ipaddress
+
+          import requests
+          from requests.utils import get_environ_proxies, select_proxy
+
+          # 与 update_dns.py 的 PPIP_CHECK_URL 同源；只访问追踪端点，不请求 /check。
+          trace_url = "https://api.090227.xyz/cdn-cgi/trace"
+          # Cloudflare 公开地址段快照，不覆盖 Cloudflare 所有产品的出口。
+          # https://www.cloudflare.com/ips-v4 和 https://www.cloudflare.com/ips-v6
+          cf_ranges = """
+          173.245.48.0/20
+          103.21.244.0/22
+          103.22.200.0/22
+          103.31.4.0/22
+          141.101.64.0/18
+          108.162.192.0/18
+          190.93.240.0/20
+          188.114.96.0/20
+          197.234.240.0/22
+          198.41.128.0/17
+          162.158.0.0/15
+          104.16.0.0/13
+          104.24.0.0/14
+          172.64.0.0/13
+          131.0.72.0/22
+          2400:cb00::/32
+          2606:4700::/32
+          2803:f800::/32
+          2405:b500::/32
+          2405:8100::/32
+          2a06:98c0::/29
+          2c0f:f248::/32
+          """
+
+          try:
+              proxy = select_proxy(trace_url, get_environ_proxies(trace_url))
+              print("检测接口同源的环境代理：" + ("已选中" if proxy else "未选中"))
+              response = requests.get(trace_url, timeout=(5, 10), allow_redirects=False)
+          except requests.exceptions.Timeout:
+              raise SystemExit("出口诊断请求超时，来源未知。") from None
+          except requests.exceptions.ProxyError:
+              raise SystemExit("出口诊断的代理连接失败，来源未知。") from None
+          except (requests.exceptions.RequestException, OSError, ValueError):
+              raise SystemExit("出口诊断请求或连接配置异常，来源未知。") from None
+
+          print(f"同源追踪 HTTP 状态：{response.status_code}")
+          if response.status_code != 200:
+              raise SystemExit("同源追踪未返回 HTTP 200，未跟随重定向，来源未知。")
+
+          fields = {"ip": [], "warp": []}
+          for line in response.text.splitlines():
+              key, sep, value = line.partition("=")
+              if sep and key in fields:
+                  fields[key].append(value.strip())
+
+          ip_fields = fields["ip"]
+          if len(ip_fields) != 1 or "%" in ip_fields[0]:
+              raise SystemExit("同源追踪缺少唯一有效的来源 IP，来源未知。")
+          try:
+              address = ipaddress.ip_address(ip_fields[0])
+          except ValueError:
+              raise SystemExit("同源追踪返回的来源 IP 格式异常，来源未知。") from None
+
+          if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+              address = address.ipv4_mapped
+          if not address.is_global or address.is_multicast:
+              raise SystemExit("同源追踪未返回公网来源 IP，来源未知。")
+
+          matched = any(address in ipaddress.ip_network(cidr) for cidr in cf_ranges.split())
+          print(f"出口地址类型：IPv{address.version}")
+          print("Cloudflare 公开地址段：" + ("命中" if matched else "未命中（不能排除其他 Cloudflare 出口）"))
+          warp = fields["warp"][0] if len(fields["warp"]) == 1 else ""
+          print("同源追踪报告的 WARP 状态：" + (warp if warp in {"on", "off", "plus"} else "未知"))
+          PY
+
       - name: Run update_dns.py
+        if: ${{ github.event.inputs.mode != 'diagnose' }}
         env:
           ABUSEIPDB_API_KEY: ${{ secrets.ABUSEIPDB_API_KEY }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -98,7 +179,7 @@ jobs:
           fi
 
       - name: Upload Debug Artifacts
-        if: always()
+        if: ${{ always() && github.event.inputs.mode != 'diagnose' }}
         uses: actions/upload-artifact@v4
         with:
           name: debug-${{ github.run_id }}
